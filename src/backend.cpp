@@ -13,16 +13,27 @@
 #include <QMimeDatabase>
 #include <QLockFile>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QStorageInfo>
 #include <QUrl>
 #include <QtConcurrent>
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+namespace {
+QList<Backend *> &liveBackends() {
+    static QList<Backend *> list;
+    return list;
+}
+}
+
 Backend::Backend(const QString &home, QObject *parent)
     : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home) {
+    liveBackends().append(this);
+    m_folder.setFoldersFirst(foldersFirstDefault());
     m_noticeTimer.setSingleShot(true);
     m_noticeTimer.setInterval(4000);
     connect(&m_noticeTimer, &QTimer::timeout, this, [this] {
@@ -180,13 +191,29 @@ QString inherited(const QHash<QString, QString> &sorts, QString path) {
 // Cached per settings file and its on-disk stat, so sortFor() doesn't
 // reopen and parse folio.conf on every column or navigation while still
 // picking up changes made by another Folio process (such as the chooser).
-struct SortsCache {
-    QString file;
+struct FileStamp {
     bool existed = false;
     qint64 mtimeSec = 0;
     qint64 mtimeNsec = 0;
     qint64 size = 0;
+
+    static FileStamp of(const QString &path) {
+        struct stat st{};
+        if (::stat(QFile::encodeName(path).constData(), &st) != 0)
+            return {};
+        return {true, st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_size};
+    }
+    bool operator==(const FileStamp &other) const {
+        return existed == other.existed
+               && (!existed || (mtimeSec == other.mtimeSec && mtimeNsec == other.mtimeNsec && size == other.size));
+    }
+};
+
+struct SortsCache {
+    QString file;
+    FileStamp stamp;
     QHash<QString, QString> sorts;
+    bool foldersFirst = false;
 };
 
 SortsCache &sortsCache() {
@@ -194,74 +221,80 @@ SortsCache &sortsCache() {
     return cache;
 }
 
-const QHash<QString, QString> &cachedSorts(const QString &file) {
+const SortsCache &cachedSettings(const QString &file) {
     static const QString defaultPath = QSettings().fileName();
     const QString path = file.isEmpty() ? defaultPath : file;
-    struct stat st{};
-    const bool exists = ::stat(QFile::encodeName(path).constData(), &st) == 0;
+    const FileStamp stamp = FileStamp::of(path);
     auto &cache = sortsCache();
-    if (cache.file == path && cache.existed == exists
-        && (!exists || (cache.mtimeSec == st.st_mtim.tv_sec && cache.mtimeNsec == st.st_mtim.tv_nsec
-                        && cache.size == st.st_size)))
-        return cache.sorts;
+    if (cache.file == path && cache.stamp == stamp)
+        return cache;
     cache.file = path;
-    cache.existed = exists;
-    cache.mtimeSec = exists ? st.st_mtim.tv_sec : 0;
-    cache.mtimeNsec = exists ? st.st_mtim.tv_nsec : 0;
-    cache.size = exists ? st.st_size : 0;
-    if (exists) {
+    cache.stamp = stamp;
+    if (stamp.existed) {
         QSettings settings = sortSettings(file);
         cache.sorts = readSorts(settings);
+        cache.foldersFirst = settings.value("foldersFirst", false).toBool();
     } else {
         cache.sorts.clear();
+        cache.foldersFirst = false;
     }
-    return cache.sorts;
+    return cache;
 }
-}
-
-QString Backend::sortFor(const QString &path) {
-    const auto &sorts = cachedSorts(s_settingsFile);
-    return sorts.contains(path) ? sorts.value(path) : inherited(sorts, path);
-}
-
-void Backend::rememberSort(const QString &path, const QString &sort) {
-    QSettings settings = sortSettings(s_settingsFile);
-    // The list is read and rewritten whole: another Folio (a file chooser,
-    // say) doing the same at once would otherwise undo this one's choice.
-    QLockFile lock(settings.fileName() + ".sorts.lock");
+template <typename Mutate>
+void updateSettings(const QString &file, Mutate &&mutate) {
+    QSettings settings = sortSettings(file);
+    const QString filePath = settings.fileName();
+    // QLockFile does not create missing parent folders, so ensure the
+    // settings directory exists before taking the lock (for example on a
+    // fresh profile before folio.conf has been written).
+    QDir().mkpath(QFileInfo(filePath).absolutePath());
+    // Settings are read and rewritten whole under a lock so another Folio
+    // (a file chooser, say) doing the same at once can't undo this choice.
+    QLockFile lock(filePath + ".sorts.lock");
     if (!lock.lock())
         return;
     settings.sync();
     auto sorts = readSorts(settings);
-    // An order the folder would take anyway is left to its parent, so
-    // changing the parent's later changes it too.
-    if (sort == inherited(sorts, path))
-        sorts.remove(path);
-    else
-        sorts.insert(path, sort);
-    QStringList paths = sorts.keys();
-    paths.sort();
-    // Rewritten whole, so a shorter list leaves none of the old entries.
-    settings.remove("sorts");
-    settings.beginWriteArray("sorts", paths.size());
-    for (int i = 0; i < paths.size(); ++i) {
-        settings.setArrayIndex(i);
-        settings.setValue("path", paths[i]);
-        settings.setValue("sort", sorts.value(paths[i]));
-    }
-    settings.endArray();
+    bool foldersFirst = settings.value("foldersFirst", false).toBool();
+    mutate(settings, sorts, foldersFirst);
     settings.sync();
-    // Update the in-memory cache to match what we just wrote.
-    const QString filePath = settings.fileName();
-    struct stat st{};
-    const bool exists = ::stat(QFile::encodeName(filePath).constData(), &st) == 0;
     auto &cache = sortsCache();
     cache.file = filePath;
-    cache.existed = exists;
-    cache.mtimeSec = exists ? st.st_mtim.tv_sec : 0;
-    cache.mtimeNsec = exists ? st.st_mtim.tv_nsec : 0;
-    cache.size = exists ? st.st_size : 0;
+    cache.stamp = FileStamp::of(filePath);
     cache.sorts = std::move(sorts);
+    cache.foldersFirst = foldersFirst;
+}
+}
+
+QString Backend::sortFor(const QString &path) {
+    const auto &sorts = cachedSettings(s_settingsFile).sorts;
+    return sorts.contains(path) ? sorts.value(path) : inherited(sorts, path);
+}
+
+bool Backend::foldersFirstDefault() {
+    return cachedSettings(s_settingsFile).foldersFirst;
+}
+
+void Backend::rememberSort(const QString &path, const QString &sort) {
+    updateSettings(s_settingsFile, [&](QSettings &settings, QHash<QString, QString> &sorts, bool &) {
+        // An order the folder would take anyway is left to its parent, so
+        // changing the parent's later changes it too.
+        if (sort == inherited(sorts, path))
+            sorts.remove(path);
+        else
+            sorts.insert(path, sort);
+        QStringList paths = sorts.keys();
+        paths.sort();
+        // Rewritten whole, so a shorter list leaves none of the old entries.
+        settings.remove("sorts");
+        settings.beginWriteArray("sorts", paths.size());
+        for (int i = 0; i < paths.size(); ++i) {
+            settings.setArrayIndex(i);
+            settings.setValue("path", paths[i]);
+            settings.setValue("sort", sorts.value(paths[i]));
+        }
+        settings.endArray();
+    });
 }
 
 void Backend::chooseSort(const QString &sort) {
@@ -274,11 +307,29 @@ void Backend::chooseSort(const QString &sort) {
     emit sortsChanged();
 }
 
-void Backend::navigate(const QString &path) {
-    go(path, true);
+void Backend::syncFoldersFirst(bool foldersFirst, Backend *skip) {
+    for (Backend *b : liveBackends()) {
+        const bool notifyPreview = b->previewing() && b->m_folder.foldersFirst() != foldersFirst;
+        if (b != skip)
+            b->m_folder.setFoldersFirst(foldersFirst);
+        if (notifyPreview)
+            b->m_preview.write(foldersFirst ? "folders-first 1\n" : "folders-first 0\n");
+    }
 }
 
-bool Backend::go(const QString &path, bool record) {
+void Backend::setFoldersFirst(bool foldersFirst) {
+    updateSettings(s_settingsFile, [&](QSettings &settings, QHash<QString, QString> &, bool &stored) {
+        stored = foldersFirst;
+        settings.setValue("foldersFirst", foldersFirst);
+    });
+    syncFoldersFirst(foldersFirst);
+}
+
+void Backend::navigate(const QString &path, bool selectFirst) {
+    go(path, true, selectFirst ? Arrival::First : Arrival::Unselected);
+}
+
+bool Backend::go(const QString &path, bool record, Arrival arrival, const QString &selection) {
     const QString clean = FolderModel::isView(path) ? path : QDir::cleanPath(path);
     // The trash folder only exists once something has been trashed; the
     // spec lets anyone create it, so Trash always opens.
@@ -295,14 +346,35 @@ bool Backend::go(const QString &path, bool record) {
         setMessage(tr("%1 isn't a folder.").arg(clean));
         return false;
     }
+    // Moving on clears any stale problem banner from the folder left behind.
+    setMessage({});
     if (record) {
         if (m_index >= 0 && m_history.value(m_index) == clean)
             return true;
         m_history = m_history.mid(0, m_index + 1);
         m_history << clean;
         m_index = m_history.size() - 1;
+        emit historyChanged();
     }
-    m_folder.setPath(clean, sortFor(clean));
+    m_pendingSelection = selection;
+    m_arrival = arrival;
+    const bool wasNavigating = m_navigating;
+    if (!wasNavigating) {
+        m_navigating = true;
+        emit navigatingChanged();
+    }
+    const auto finishNavigation = qScopeGuard([this, wasNavigating] {
+        if (!wasNavigating && m_navigating) {
+            m_navigating = false;
+            emit navigatingChanged();
+        }
+    });
+    const bool ff = foldersFirstDefault();
+    const bool previewChanged = previewing() && m_folder.foldersFirst() != ff;
+    m_folder.setPath(clean, sortFor(clean), ff);
+    if (previewChanged)
+        m_preview.write(ff ? "folders-first 1\n" : "folders-first 0\n");
+    syncFoldersFirst(ff, this);
     if (s_working == this)
         moveWorkingDirectory();
     emit pathChanged();
@@ -313,6 +385,8 @@ bool Backend::go(const QString &path, bool record) {
 void Backend::keepWorkingDirectory() {
     s_working = this;
     moveWorkingDirectory();
+    // Pick up any foldersFirst change written by another Folio process (e.g. a file chooser).
+    syncFoldersFirst(foldersFirstDefault());
 }
 
 void Backend::moveWorkingDirectory() {
@@ -331,8 +405,19 @@ void Backend::open(const QString &path) {
         navigate(path);
         return;
     }
+    if (const QString problem = FileOps::linkProblem(path); !problem.isEmpty()) {
+        setMessage(problem);
+        return;
+    }
     if (m_choosing) {
         emit chosen(path);
+        return;
+    }
+    // An archive is unpacked beside itself, as Extract does, rather than
+    // opened in an archive app; not one in any drive's trash, which is
+    // restored first.
+    if (m_fileOps && m_fileOps->canExtract({path}) && !m_fileOps->inTrash(path)) {
+        m_fileOps->extract({path});
         return;
     }
     // The desktop's default app for the type, or for the nearest type it
@@ -351,9 +436,7 @@ void Backend::goUp() {
         return;
     // Arriving back in the parent keeps the folder we came from selected, so
     // going up and down again is one keystroke each way.
-    m_pendingSelection = QFileInfo(path()).fileName();
-    m_leftBehind = true;
-    navigate(parent);
+    go(parent, true, Arrival::LeftBehind, QFileInfo(path()).fileName());
 }
 
 // A folder in the history that's gone (deleted, or on a machine that went
@@ -361,16 +444,11 @@ void Backend::goUp() {
 void Backend::back() {
     if (!canBack())
         return;
-    const QString pending = m_pendingSelection;
-    const bool leftBehind = m_leftBehind;
-    m_pendingSelection = QFileInfo(path()).fileName();
-    m_leftBehind = true;
     --m_index;
-    if (!go(m_history.at(m_index), false)) {
+    if (!go(m_history.at(m_index), false, Arrival::LeftBehind, QFileInfo(path()).fileName()))
         ++m_index;
-        m_pendingSelection = pending;
-        m_leftBehind = leftBehind;
-    }
+    else
+        emit historyChanged();
 }
 
 void Backend::forward() {
@@ -379,10 +457,12 @@ void Backend::forward() {
     ++m_index;
     if (!go(m_history.at(m_index), false))
         --m_index;
+    else
+        emit historyChanged();
 }
 
 QString Backend::driveName(const QString &root) const {
-    if (m_places)
+    if (!root.isEmpty() && m_places)
         for (const QVariant &device : m_places->devices())
             if (const QVariantMap drive = device.toMap(); drive.value("path").toString() == root)
                 return drive.value("name").toString();
@@ -447,7 +527,7 @@ void Backend::arrive(const QString &folder) {
     const QString remoteHome = folder + QDir::homePath();
     const QFileInfo target(m_mountBare && QFileInfo(remoteHome).isDir() ? remoteHome : folder);
     // An address can name a file, which opens its folder with it selected.
-    if (target.isDir() || !target.exists())
+    if (target.isDir() || (!target.exists() && !target.isSymLink()))
         navigate(target.filePath());
     else
         showItem(target.filePath());
@@ -517,14 +597,15 @@ void Backend::perform(const QString &plugin, const QString &action, const QStrin
 void Backend::finish(int run, const Plugins::Result &result) {
     if (m_runs.removeIf([run](const auto &r) { return r.first == run; }) > 0)
         emit busyChanged();
-    if (!result.error.isEmpty())
-        setMessage(result.error);
     if (!result.copy.isEmpty())
         QGuiApplication::clipboard()->setText(result.copy);
     if (!result.notice.isEmpty())
         showNotice(result.notice);
     if (!result.path.isEmpty())
         navigate(Plugins::expand(result.path));
+    // Set after navigate(), since navigating clears the error banner.
+    if (!result.error.isEmpty())
+        setMessage(result.error);
 }
 
 void Backend::showNotice(const QString &notice) {
@@ -537,9 +618,27 @@ void Backend::dismissMessage() {
     setMessage({});
 }
 
+void Backend::clearRecents() {
+    QPointer<Backend> self(this);
+    const QString failure = tr("Couldn't clear Recents.");
+    FolderModel::clearRecentAsync(this, [self, failure](bool ok) {
+        if (!self)
+            return;
+        if (!ok) {
+            self->setMessage(failure);
+            return;
+        }
+        if (self->message() == failure)
+            self->setMessage({});
+        if (self->path() == FolderModel::recentPath())
+            self->m_folder.reload();
+    });
+}
+
 QString Backend::takeSelection() {
     const QString name = m_pendingSelection;
     m_pendingSelection.clear();
+    m_arrival = Arrival::First;
     return name;
 }
 
@@ -566,19 +665,24 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
     const QString path = item.value("path").toString();
     const QString kind = item.value("kind").toString();
     const QString mime = item.value("mime").toString();
+    const QString extension = item.value("extension").toString();
     const QDateTime modified = item.value("modified").toDateTime();
     const qint64 size = item.value("size").toLongLong();
     const quint64 generation = ++*m_describing;
+    const bool knownInvalidLink = FolderModel::isInvalidLinkKind(kind);
     const QString cacheKey = path.startsWith('/') && modified.isValid()
-                                 ? path + '\n' + mime + '\n' + (inTrash ? QLatin1Char('1') : QLatin1Char('0')) + '\n'
-                                       + QString::number(modified.toMSecsSinceEpoch()) + '\n' + QString::number(size)
+                                 ? path + '\n' + kind + '\n' + mime + '\n' + (inTrash ? QLatin1Char('1') : QLatin1Char('0'))
+                                       + '\n' + QString::number(modified.toMSecsSinceEpoch()) + '\n' + QString::number(size)
                                  : QString();
     const QVariantMap *cached = !cacheKey.isEmpty() ? m_detailsCache.object(cacheKey) : nullptr;
+    const bool hasCachedText = cached && cached->value("archiveListed").toBool()
+                               && !cached->value("text").toString().isEmpty();
+    const QString cachedText = hasCachedText ? cached->value("text").toString() : QString();
     // The same item again (its folder re-read) keeps what it shows until
     // the new reading is in, rather than flickering. A recently described
     // item shows its cached metadata immediately while refreshing quietly.
     QVariantMap details;
-    if (const QString described = path + '\n' + mime; described != m_described) {
+    if (const QString described = path + '\n' + kind + '\n' + mime; described != m_described) {
         m_described = described;
         m_pluginRows.clear();
         if (cached) {
@@ -592,9 +696,9 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
     } else if (!path.startsWith('/')) {
         setDescribing(false);
     }
-    // Plugins say things about real files and folders, not trashed ones or
-    // a plugin's own items.
-    m_pluginItem = path.startsWith('/') && !inTrash ? item : QVariantMap();
+    // Plugins say things about real files and folders, not trashed ones,
+    // invalid links or a plugin's own items.
+    m_pluginItem = path.startsWith('/') && !inTrash && !knownInvalidLink ? item : QVariantMap();
     showPluginRows(askPlugins());
     // Every real file and folder has a creation time to read; a plugin's
     // item has none.
@@ -604,11 +708,17 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
     // Reading the file waits on its disk, which for a slow mount would hold
     // up moving through files, so it happens off the UI thread.
     auto *watcher = new QFutureWatcher<QVariantMap>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation, details, path, mime, cacheKey]() mutable {
+    connect(watcher, &QFutureWatcherBase::finished, this,
+            [this, watcher, generation, details, path, mime, cacheKey, hasCachedText, cachedText]() mutable {
         watcher->deleteLater();
         if (generation != *m_describing)
             return; // The selection moved on while this was read.
         details.insert(watcher->result());
+        const bool isArchive = Previewer::listsArchive(details.value("mime", mime).toString());
+        if (isArchive && hasCachedText) {
+            details.insert("text", cachedText);
+            details.insert("archiveListed", true);
+        }
         const bool changed = details != m_details;
         m_details = details;
         if (!cacheKey.isEmpty())
@@ -619,25 +729,35 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
         // An archive's names, by the type read from what it holds when its
         // name gave none. bsdtar can take seconds, so listings take a
         // thread of their own, and the rest of what's read never waits on one.
-        if (!Previewer::listsArchive(details.value("mime", mime).toString()))
+        if (!isArchive || hasCachedText)
             return;
         static QThreadPool *const listing = [] {
             auto *pool = new QThreadPool;
             pool->setMaxThreadCount(1);
             return pool;
         }();
-        auto *names = new QFutureWatcher<QString>(this);
+        auto *names = new QFutureWatcher<QPair<QString, bool>>(this);
         connect(names, &QFutureWatcherBase::finished, this, [this, names, generation, cacheKey] {
             names->deleteLater();
             if (generation != *m_describing)
                 return;
-            m_details.insert("text", names->result());
+            const auto [text, ok] = names->result();
+            m_details.insert("text", text);
+            if (ok)
+                m_details.insert("archiveListed", true);
+            else
+                m_details.remove("archiveListed");
             if (!cacheKey.isEmpty())
                 m_detailsCache.insert(cacheKey, new QVariantMap(m_details));
             emit detailsChanged();
         });
         names->setFuture(QtConcurrent::run(listing, [path, latest = m_describing, generation] {
-            return *latest == generation ? Previewer::archiveNames(path) : QString();
+            const auto cancelled = [&] { return *latest != generation; };
+            if (cancelled() || !QFileInfo(path).isFile())
+                return qMakePair(QString(), false);
+            bool ok = false;
+            const QString text = Previewer::archiveNames(path, 500, &ok, cancelled);
+            return qMakePair(text, ok);
         }));
     });
     // Stepping through files faster than they're read queues readings; the
@@ -654,30 +774,68 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
         pool->setMaxThreadCount(4);
         return pool;
     }();
-    const bool unnamed = mime == "application/octet-stream";
-    watcher->setFuture(QtConcurrent::run(reading, [path, kind, mime, unnamed, inTrash, latest = m_describing, generation] {
+    watcher->setFuture(QtConcurrent::run(reading, [path, kind, mime, extension, knownInvalidLink, inTrash, latest = m_describing, generation] {
         QVariantMap read;
         if (*latest != generation)
             return read;
+        read.insert("path", path);
         const QByteArray encoded = QFile::encodeName(path);
         struct statx stx{};
+        bool haveStat = false;
+        bool invalidLink = false;
+        QString resolvedKind = kind;
+        QString resolvedMime = mime;
         if (::statx(AT_FDCWD, encoded.constData(), 0, STATX_MODE | (inTrash ? 0u : STATX_BTIME), &stx) == 0) {
+            haveStat = true;
             if (stx.stx_mask & STATX_MODE)
                 read.insert("permissions", permissionsText(stx.stx_mode));
-            if (!inTrash && (stx.stx_mask & STATX_BTIME))
-                read.insert("created", QDateTime::fromMSecsSinceEpoch(stx.stx_btime.tv_sec * 1000LL
-                                                                      + stx.stx_btime.tv_nsec / 1000000LL));
+            if (knownInvalidLink) {
+                const FolderModel::Entry fresh = FolderModel::entryFor(QFileInfo(path), QMimeDatabase());
+                resolvedKind = fresh.kind;
+                resolvedMime = fresh.mime;
+                read.insert("kind", fresh.kind);
+                read.insert("mime", fresh.mime);
+            }
+        } else {
+            const int err = errno;
+            if (::statx(AT_FDCWD, encoded.constData(), AT_SYMLINK_NOFOLLOW,
+                        STATX_TYPE | (inTrash ? 0u : STATX_BTIME), &stx) == 0
+                && S_ISLNK(stx.stx_mode)) {
+                haveStat = true;
+                invalidLink = true;
+                read.insert("mime", QStringLiteral("inode/symlink"));
+                read.insert("kind", FolderModel::linkKindForError(err));
+                read.insert("linkTarget", QFileInfo(path).readSymLink());
+            }
         }
+        if (haveStat && !inTrash && (stx.stx_mask & STATX_BTIME))
+            read.insert("created", QDateTime::fromMSecsSinceEpoch(stx.stx_btime.tv_sec * 1000LL
+                                                                  + stx.stx_btime.tv_nsec / 1000000LL));
         if (inTrash) {
             read.insert("origin", FileOps::originalPath(path));
             read.insert("deleted", FileOps::deletedAt(path));
         }
-        // The type read is this file's alone: the pane believes it only for the path it was read from.
-        if (unnamed) {
-            read.insert("path", path);
-            read.insert("mime", FolderModel::typeByContent(path, mime));
+        if (invalidLink)
+            return read;
+        // Whether opening this item unpacks it (matching Backend::open()):
+        // a regular file whose name is an extractable archive and not in any trash.
+        if (haveStat && S_ISREG(stx.stx_mode) && !inTrash
+            && FileOps::isExtractableName(path) && !FileOps::inTrash(path)) {
+            read.insert("extractable", true);
         }
-        if (kind == "image") {
+        // The type read is this file's alone: the pane believes it only for the path it was read from.
+        const bool isDir = resolvedKind == "folder" || (haveStat && S_ISDIR(stx.stx_mode));
+        if (!isDir && (resolvedMime.isEmpty() || resolvedMime == "application/octet-stream")) {
+            const QString sniffed = FolderModel::typeByContent(path, QStringLiteral("application/octet-stream"));
+            if (sniffed != "application/octet-stream") {
+                resolvedMime = sniffed;
+                const QString ext = !extension.isEmpty() ? extension : QFileInfo(path).suffix();
+                resolvedKind = FolderModel::refinedKind(resolvedKind, resolvedMime, ext);
+                read.insert("mime", resolvedMime);
+                read.insert("kind", resolvedKind);
+            }
+        }
+        if (resolvedKind == "image") {
             QImageReader reader(path);
             reader.setAutoTransform(true);
             // A decoder that throws (LibRaw, #164) leaves the size unknown,
@@ -694,7 +852,7 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
                 read.insert("width", size.width());
                 read.insert("height", size.height());
             }
-        } else if (kind == "text") {
+        } else if (Previewer::readsAsText(resolvedKind, resolvedMime)) {
             // Enough of the top of the file to recognize it, never the whole
             // thing: a log can be gigabytes.
             read.insert("text", Previewer::readText(path, 6000).section('\n', 0, 40));
@@ -737,22 +895,11 @@ bool Backend::askPlugins() {
         });
 }
 
-QString Backend::typeName(const QString &mime) {
-    static QString cachedLocale;
-    static QHash<QString, QString> cache;
-    const QString locale = QLocale().name();
-    if (locale != cachedLocale) {
-        cachedLocale = locale;
-        cache.clear();
-    }
-    if (const auto it = cache.constFind(mime); it != cache.cend())
-        return *it;
-    const QString comment = QMimeDatabase().mimeTypeForName(mime).comment();
-    cache.insert(mime, comment);
-    return comment;
-}
-
 Backend::~Backend() {
+    liveBackends().removeOne(this);
+    // Cancel any queued details reads, archive listings, or plugin details
+    // commands before they start work for a window that is going away.
+    ++*m_describing;
     if (s_working == this)
         s_working = nullptr;
     // The preview follows this window; it closes with it.
@@ -790,7 +937,7 @@ QString Backend::expandTyped(const QString &text, const QString &home, const QSt
     return t;
 }
 
-bool Backend::goTyped(const QString &text) {
+bool Backend::goTyped(const QString &text, const QString &relativeTo) {
     // A server is mounted through GVfs, which also says where on the mount
     // the address's path is (a WebDAV address's path can be part of the
     // mount itself), and connecting goes there.
@@ -807,13 +954,13 @@ bool Backend::goTyped(const QString &text) {
     // A view is typed as the path bar shows it, by its own name.
     if (const QString view = text.trimmed(); FolderModel::isView(view))
         return go(view, true);
-    const QString target = QDir::cleanPath(expandTyped(text, m_home, path()));
+    const QString target = QDir::cleanPath(expandTyped(text, m_home, relativeTo.isEmpty() ? path() : relativeTo));
     const QFileInfo info(target);
     if (info.isDir()) {
         navigate(target);
         return true;
     }
-    if (info.exists()) {
+    if (info.exists() || info.isSymLink()) {
         showItem(target);
         return true;
     }
@@ -863,9 +1010,11 @@ void Backend::togglePreview(const QString &path) {
     if (path.isEmpty())
         return;
     QStringList args{"preview", "--follow", "--sort", m_folder.sortMode()};
+    if (m_folder.foldersFirst())
+        args << "--folders-first";
     if (m_folder.showHidden())
         args << "--hidden";
-    args << path;
+    args << "--" << path;
     m_previewed = path;
     m_preview.setProcessChannelMode(QProcess::ForwardedErrorChannel);
     m_closingPreview = false;
@@ -880,24 +1029,31 @@ void Backend::followSelection(const QString &path) {
 }
 
 void Backend::showFolder(const QString &path) {
-    navigate(path);
+    if (go(path, true)) {
+        m_pendingSelection.clear();
+        m_arrival = Arrival::First;
+    }
     emit activateRequested();
 }
 
 void Backend::showItem(const QString &path) {
     const QFileInfo info(path);
-    m_pendingSelection = info.fileName();
-    m_leftBehind = false;
+    const QString name = info.fileName();
     const QString parent = info.absolutePath();
     if (parent == this->path()) {
-        if (!m_folder.loading() && m_folder.indexOf(m_pendingSelection) >= 0) {
-            emit selectRequested(m_pendingSelection);
+        setMessage({});
+        if (!m_folder.loading() && m_folder.indexOf(name) >= 0) {
             m_pendingSelection.clear();
-        } else if (!m_folder.loading()) {
-            m_folder.reload();
+            m_arrival = Arrival::First;
+            emit selectRequested(name);
+        } else {
+            m_pendingSelection = name;
+            m_arrival = Arrival::Picked;
+            if (!m_folder.loading())
+                m_folder.reload();
         }
     } else {
-        navigate(parent);
+        go(parent, true, Arrival::Picked, name);
     }
     emit activateRequested();
 }
