@@ -1089,14 +1089,19 @@ private slots:
         window->close();
         QTRY_COMPARE(replies, (QList<std::pair<uint, QStringList>>{{1, {}}}));
 
-        // With nothing in the way, the files go into the folder shown.
+        // Navigating leaves the selection behind and saves in the new folder.
         replies.clear();
         files.title = "Save more files";
         files.files = {"new.txt", "other.txt"};
         window = open(files);
         QVERIFY(window);
+        QTRY_VERIFY(listed(window).contains("sub"));
+        paneOf(window)->showItem(home.filePath("sub"));
+        QTRY_COMPARE(paneOf(window)->folder()->selectedPaths(), QStringList{home.filePath("sub")});
+        paneOf(window)->navigate(home.filePath("pick"));
+        QTRY_VERIFY(listed(window).contains("inner"));
         QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
-        QCOMPARE(replies, (QList<std::pair<uint, QStringList>>{{0, {uri("new.txt"), uri("other.txt")}}}));
+        QCOMPARE(replies, (QList<std::pair<uint, QStringList>>{{0, {uri("pick/new.txt"), uri("pick/other.txt")}}}));
 
         replies.clear();
         files.title = "Save several files into the selected folder";
