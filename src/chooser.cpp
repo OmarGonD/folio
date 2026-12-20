@@ -253,7 +253,9 @@ void ChooserDialog::setFilter(int filter) {
 }
 
 QString ChooserDialog::destination(const QString &folder, const QStringList &selected) {
-    return selected.size() == 1 && QFileInfo(selected.first()).isDir() ? selected.first() : folder;
+    if (selected.size() == 1 && QFileInfo(folder).isDir() && QFileInfo(selected.first()).isDir())
+        return selected.first();
+    return folder;
 }
 
 QStringList ChooserDialog::existing(const QStringList &paths) {

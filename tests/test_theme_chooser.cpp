@@ -616,11 +616,15 @@ private slots:
         QCOMPARE(request.answer(here, {}, "missing/x.txt"), QStringList());
         QCOMPARE(request.answer(here, {}, "  "), QStringList());
         QCOMPARE(request.answer("recent:", {}, "x.txt"), QStringList());
+        // A real directory selected in Recents does not make it a save location.
+        const QString recent = ChooserDialog::destination("recent:", {sub});
+        QCOMPARE(request.answer(recent, {sub}, "x.txt"), QStringList());
 
         // SaveFiles: each name, in order, in the folder shown.
         request.mode = ChooserRequest::SaveFiles;
         request.files = {"z.txt", "a.txt"};
         QCOMPARE(request.answer(sub, {a}, "typed"), QStringList({sub + "/z.txt", sub + "/a.txt"}));
+        QCOMPARE(request.answer(recent, {sub}, {}), QStringList());
         QCOMPARE(request.answer("plugin:hosts", {}, {}), QStringList());
 
         QCOMPARE(ChooserDialog::existing({a, sub + "/z.txt", sub}), QStringList({a, sub}));
