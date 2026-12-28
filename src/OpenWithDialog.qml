@@ -10,8 +10,9 @@ import QtQuick.Layouts
 FolioDialog {
     id: dialog
 
-    // The file to open, and its type when the menu knew it.
+    // The file(s) to open, and the first one's type when the menu knew it.
     property string path: ""
+    property var paths: []
     // {id, name, isDefault}, the type's apps first, then the rest by name.
     property var apps: []
     property int current: 0
@@ -27,13 +28,22 @@ FolioDialog {
     onScrimClicked: close()
 
     function open(target, knownMime) {
-        path = target
-        apps = fileOps.allApps(target, knownMime || "")
+        if (target && typeof target !== "string" && target.length !== undefined) {
+            paths = Array.from(target)
+            path = paths.length > 0 ? String(paths[0]) : ""
+        } else {
+            paths = target ? [String(target)] : []
+            path = target ? String(target) : ""
+        }
+        apps = fileOps.allApps(path, knownMime || "")
         field.text = ""
         current = 0
         field.forceActiveFocus()
     }
-    function close() { path = "" }
+    function close() {
+        paths = []
+        path = ""
+    }
     // The keys step the list without leaving the field, so typing narrows it
     // as the cursor moves. Not `step`, which FolioDialog keeps for Tab.
     function moveSelection(by) {
@@ -44,10 +54,13 @@ FolioDialog {
     function choose() {
         if (!picked)
             return
-        const target = path
+        const targets = paths.length > 0 ? paths.slice() : (path ? [path] : [])
         const id = picked.id
         close()
-        fileOps.openWith(target, id)
+        if (targets.length === 1)
+            fileOps.openWith(targets[0], id)
+        else
+            fileOps.openWithPaths(targets, id)
     }
 
     Keys.onEscapePressed: dialog.close()
@@ -55,7 +68,9 @@ FolioDialog {
     FolioText {
         Layout.fillWidth: true
         horizontalAlignment: Text.AlignLeft
-        text: dialog.path.slice(dialog.path.lastIndexOf("/") + 1)
+        text: dialog.paths.length > 1
+              ? qsTr("%Ln items", "", dialog.paths.length)
+              : dialog.path.slice(dialog.path.lastIndexOf("/") + 1)
         color: theme.secondaryForeground
         elide: Text.ElideRight
     }

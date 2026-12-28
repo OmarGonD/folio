@@ -1624,7 +1624,8 @@ private slots:
                                 { id: "alpha", name: "Alpha" },
                                 { id: "viewer", name: "Viewer" }]
                     },
-                    openWith: (path, id) => opened.push([path, id])
+                    openWith: (path, id) => opened.push([path, id]),
+                    openWithPaths: (paths, id) => opened.push([paths, id])
                 }
             })()
         )");
@@ -1712,6 +1713,19 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QVERIFY(!dialog->isVisible());
 
+        // Selecting multiple items shows the count and opens them all at once.
+        const QString second = dir.filePath("other.notes");
+        QVERIFY(QMetaObject::invokeMethod(dialog, "open", Q_ARG(QVariant, QStringList({path, second})),
+                                          Q_ARG(QVariant, QString("text/plain"))));
+        QCoreApplication::processEvents();
+        QCOMPARE(dialog->property("paths").toStringList(), QStringList({path, second}));
+        QTest::keyClick(window, Qt::Key_Return);
+        const QJSValue multiCall = opened.property(opened.property("length").toInt() - 1);
+        QCOMPARE(multiCall.property(0).toVariant().toStringList(), QStringList({path, second}));
+        QCOMPARE(multiCall.property(1).toString(), QString("editor"));
+        QVERIFY(!dialog->isVisible());
+        QVERIFY(dialog->property("paths").toStringList().isEmpty());
+
         // Tab moves the keyboard to the buttons, as in every dialog, rather
         // than picking the next app; Shift+Tab brings it back to the field.
         open();
@@ -1778,7 +1792,7 @@ private slots:
             undoName: "",
             canPaste: false, shiftHeld: () => false, canBurn: () => false,
             burnTargets: () => [], canSetExecutable: () => false, executable: () => false,
-            canExtract: () => false, openWith: () => {}, defaultAppName: () => "", open: () => {}
+            canExtract: () => false, openWith: () => {}, openWithPaths: () => {}, defaultAppName: () => "", open: () => {}
         }))");
         const QJSValue backend = engine.evaluate("({ path: '/home/x', details: {}, folder: { showHidden: false } })");
         const QJSValue plugins = engine.evaluate("({ actionsFor: () => [] })");
@@ -1854,7 +1868,7 @@ private slots:
         // apps that claim one before the rest.
         other("/home/x/project", true, "inode/directory", true);
         const QVariantList asked = root->property("asked").toList();
-        QCOMPARE(asked.value(0).toString(), QString("/home/x/project"));
+        QCOMPARE(asked.value(0).toStringList(), QStringList({"/home/x/project"}));
         QCOMPARE(asked.value(1).toString(), QString("inode/directory"));
     }
 
