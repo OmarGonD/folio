@@ -10,9 +10,8 @@ import QtQuick.Layouts
 FolioDialog {
     id: dialog
 
-    // The file(s) to open, and the first one's type when the menu knew it.
-    property string path: ""
     property var paths: []
+    readonly property string path: paths[0] || ""
     // {id, name, isDefault}, the type's apps first, then the rest by name.
     property var apps: []
     property int current: 0
@@ -28,22 +27,13 @@ FolioDialog {
     onScrimClicked: close()
 
     function open(target, knownMime) {
-        if (target && typeof target !== "string" && target.length !== undefined) {
-            paths = Array.from(target)
-            path = paths.length > 0 ? String(paths[0]) : ""
-        } else {
-            paths = target ? [String(target)] : []
-            path = target ? String(target) : ""
-        }
+        paths = typeof target === "string" ? [target] : Array.from(target || [])
         apps = fileOps.allApps(path, knownMime || "")
         field.text = ""
         current = 0
         field.forceActiveFocus()
     }
-    function close() {
-        paths = []
-        path = ""
-    }
+    function close() { paths = [] }
     // The keys step the list without leaving the field, so typing narrows it
     // as the cursor moves. Not `step`, which FolioDialog keeps for Tab.
     function moveSelection(by) {
@@ -54,13 +44,10 @@ FolioDialog {
     function choose() {
         if (!picked)
             return
-        const targets = paths.length > 0 ? paths.slice() : (path ? [path] : [])
+        const targets = paths
         const id = picked.id
         close()
-        if (targets.length === 1)
-            fileOps.openWith(targets[0], id)
-        else
-            fileOps.openWithPaths(targets, id)
+        fileOps.openWithPaths(targets, id)
     }
 
     Keys.onEscapePressed: dialog.close()

@@ -2702,8 +2702,6 @@ static GAppInfo *defaultAppInfo(const QString &mime) {
 // Launches desktop app `appId` with `paths`; returns empty on success (or
 // `missing` if `appId` isn't found), or a sentence saying why launch failed.
 static QString launchDesktopApp(const QStringList &paths, const QString &appId, const QString &missing = {}) {
-    if (paths.isEmpty())
-        return {};
     GDesktopAppInfo *app = g_desktop_app_info_new(appId.toUtf8().constData());
     if (!app)
         return missing;
@@ -2728,10 +2726,6 @@ static QString launchDesktopApp(const QStringList &paths, const QString &appId, 
         for (const QString &path : paths)
             FolderModel::recordRecentAsync(path);
     return problem;
-}
-
-static QString launchDesktopApp(const QString &path, const QString &appId, const QString &missing = {}) {
-    return launchDesktopApp(QStringList{path}, appId, missing);
 }
 
 QString FileOps::defaultAppName(const QString &mime) {
@@ -2770,7 +2764,7 @@ QString FileOps::openInDefaultApp(const QString &path) {
     const QString missing = tr("No app is set up to open %1.").arg(QFileInfo(path).fileName());
     if (id.isEmpty())
         return missing;
-    return launchDesktopApp(path, id, missing);
+    return launchDesktopApp({path}, id, missing);
 }
 
 QVariantList FileOps::appsFor(const QString &path, const QString &knownMime) const {
